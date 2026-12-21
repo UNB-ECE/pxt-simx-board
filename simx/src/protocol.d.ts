@@ -48,6 +48,24 @@ export interface FencedLifecycle {
     generation: number
 }
 
+export interface ManagedSessionState {
+    active: boolean
+    bound: boolean
+    failed: boolean
+    code: string | null
+    sessionId: string | null
+    generation: number
+    contextSeq: number
+    channel: string
+    protocolVersion: number
+    frameId: string | null
+    artifactDigest: string | null
+    targetBuildDigest: string | null
+    usage: MotorUsage
+    layout: LayoutMode
+    runState: RunState
+}
+
 export interface SimxState {
     status: PanelStatus
     protocol: number
@@ -56,6 +74,7 @@ export interface SimxState {
     unsupported: string[]
     diagnostics: string[]
     presentation: PresentationState
+    managed: ManagedSessionState
 }
 
 export interface SimxMessage {
@@ -81,9 +100,19 @@ export const USAGE_VALUES: MotorUsage[]
 export const LAYOUT_VALUES: LayoutMode[]
 export const RUN_STATE_VALUES: RunState[]
 export const FENCED_KINDS: string[]
+export const SESSION_BIND_KEYS: readonly string[]
+export const SESSION_BOUND_KEYS: readonly string[]
+export const MANAGED_CODES: { [name: string]: string }
 
 export function initialPresentation(): PresentationState
+export function initialManaged(): ManagedSessionState
 export function initialState(): SimxState
+export function resolveParentOrigin(rawValue: unknown, ownOrigin?: string): string
+export function createSessionBoundMessage(bind: any): any
+export function validateSessionBind(value: unknown, expected?: { frameId?: string; expectedChannel?: string }): any
+export function applySessionBind(state: SimxState, bind: any): { ok: boolean; state: SimxState; stateChanged: boolean; code?: string; reason?: string }
+export function failManaged(state: SimxState, code?: string): SimxState
+export function validateManagedInnerMessage(value: unknown): any
 export function validatePresentationContext(
     value: unknown,
     expectedFrameId?: string,

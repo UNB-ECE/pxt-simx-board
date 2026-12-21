@@ -5,12 +5,21 @@ import {
     CHANNEL,
     PROTOCOL_VERSION,
     applyDriverEvent,
+    applySessionBind,
+    createSessionBoundMessage,
+    failManaged,
+    initialManaged,
     initialState,
     ledIntensityFromOpacity,
     matrixChanged,
     parseMessage,
     pixelCss,
     reduce,
+    resolveParentOrigin,
+    SESSION_BIND_KEYS,
+    SESSION_BOUND_KEYS,
+    validateManagedInnerMessage,
+    validateSessionBind,
 } from "../src/protocol.js"
 
 test("channel matches the approved-repo key", () => {
@@ -394,4 +403,248 @@ test("fenced inner message preserves run state and advances fence sequence", () 
     assert.equal(next.status, "live")
     assert.equal(next.blixel.pixels[0], 0x00ff00)
     assert.equal(next.blixel.brightness, 30)
+})
+
+// ---------------------------------------------------------------------------
+// Feature #1079 managed session bind/ack and strict managed message schemas
+// ---------------------------------------------------------------------------
+
+const DIGEST_A = "sha256:" + "a".repeat(64)
+const DIGEST_B = "sha256:" + "b".repeat(64)
+
+/** Build one valid strict v1 bind envelope for managed-session tests. */
+function validBind(overrides = {}) {
+    return {
+        type: "simx-session-bind",
+        v: 1,
+        sessionId: "session-1-1",
+        generation: 1,
+        contextSeq: 1,
+        channel: CHANNEL,
+        protocolVersion: 1,
+        frameId: FRAME,
+        artifactDigest: DIGEST_A,
+        targetBuildDigest: DIGEST_B,
+        usage: "used",
+        layout: "portrait",
+        runState: "waiting",
+        ...overrides,
+    }
+}
+
+test("managed bind uses exact bind keys and emits an exact 8-key bound echo", () => {
+    assert.equal(SESSION_BIND_KEYS.length, 13)
+    assert.equal(SESSION_BOUND_KEYS.length, 8)
+    const result = validateSessionBind(validBind(), { frameId: FRAME })
+    assert.equal(result.ok, true, JSON.stringify(result))
+    assert.deepEqual(Object.keys(result.bind).sort(), [...SESSION_BIND_KEYS].sort())
+    assert.deepEqual(Object.keys(result.boundMessage).sort(), [...SESSION_BOUND_KEYS].sort())
+    assert.deepEqual(result.boundMessage, {
+        type: "simx-session-bound",
+        v: 1,
+        sessionId: "session-1-1",
+        generation: 1,
+        contextSeq: 1,
+        channel: CHANNEL,
+        protocolVersion: 1,
+        frameId: FRAME,
+    })
+    assert.deepEqual(createSessionBoundMessage(result.bind), result.boundMessage)
+})
+
+test("managed bind rejects missing/extra keys, bad fields and wrong frame with zero state", () => {
+    const base = validBind()
+    const missing = Object.fromEntries(Object.entries(base).filter(([key]) => key !== "usage"))
+    const invalid = [
+        null,
+        [],
+        missing,
+        { ...base, extra: true },
+        { ...base, type: "simx-session-bind-other" },
+        { ...base, v: 0 },
+        { ...base, v: 1.5 },
+        { ...base, protocolVersion: 0 },
+        { ...base, sessionId: "" },
+        { ...base, sessionId: "bad\nid" },
+        { ...base, generation: 0 },
+        { ...base, generation: 1.5 },
+        { ...base, contextSeq: 0 },
+        { ...base, contextSeq: Number.MAX_SAFE_INTEGER + 1 },
+        { ...base, artifactDigest: "a".repeat(64) },
+        { ...base, targetBuildDigest: "sha256:short" },
+        { ...base, usage: "maybe" },
+        { ...base, layout: "diagonal" },
+        { ...base, runState: "paused" },
+        { ...base, frameId: "" },
+    ]
+    for (const value of invalid) {
+        const result = validateSessionBind(value, { frameId: FRAME })
+        assert.equal(result.ok, false, JSON.stringify(value))
+        assert.equal(result.dropped, true)
+        assert.equal(result.stateChanged, false)
+        assert.equal(result.code, "SX_HANDSHAKE_SCHEMA", JSON.stringify(value))
+    }
+    const frameMismatch = validateSessionBind(validBind(), { frameId: "other-frame" })
+    assert.equal(frameMismatch.ok, false)
+    assert.equal(frameMismatch.code, "SX_ORIGIN_OR_SOURCE_MISMATCH")
+    const wrongChannel = validateSessionBind(validBind({ channel: "wrong/channel" }), { frameId: FRAME })
+    assert.equal(wrongChannel.code, "SX_CHANNEL_MISMATCH")
+    assert.equal(wrongChannel.failClosed, true)
+    for (const [field, value] of [["v", 2], ["protocolVersion", 2]]) {
+        const result = validateSessionBind(validBind({ [field]: value }), { frameId: FRAME })
+        assert.equal(result.ok, false)
+        assert.equal(result.code, "SX_PROTOCOL_UNSUPPORTED", `${field}=${value}`)
+        assert.equal(result.failClosed, true)
+    }
+    for (const [field, value] of [["v", 0], ["protocolVersion", 0]]) {
+        const result = validateSessionBind(validBind({ [field]: value }), { frameId: FRAME })
+        assert.equal(result.ok, false)
+        assert.equal(result.code, "SX_HANDSHAKE_SCHEMA")
+    }
+})
+
+test("managed bind installs a generation and resets transient state only for newer generations", () => {
+    const first = validateSessionBind(validBind({ usage: "used", layout: "landscape", runState: "live" }), { frameId: FRAME })
+    assert.equal(first.ok, true)
+    const installed = applySessionBind(initialState(), first.bind)
+    assert.equal(installed.ok, true)
+    assert.equal(installed.state.managed.bound, true)
+    assert.equal(installed.state.managed.generation, 1)
+    assert.equal(installed.state.managed.sessionId, "session-1-1")
+    assert.equal(installed.state.presentation.active, true)
+    assert.equal(installed.state.presentation.generation, 1)
+    assert.equal(installed.state.presentation.contextSeq, 1)
+    assert.equal(installed.state.presentation.usage, "used")
+    assert.equal(installed.state.presentation.layout, "landscape")
+    assert.equal(installed.state.presentation.runState, "live")
+    assert.equal(installed.state.status, "live")
+
+    const dirty = applyFencedInnerMessage(
+        installed.state,
+        { v: 1, type: "blixel", pixels: [0xff0000, 0, 0, 0, 0], brightness: 12 },
+        1,
+    )
+    assert.equal(dirty.blixel.pixels[0], 0xff0000)
+    // Duplicate of the active generation is rejected with zero mutation.
+    const duplicate = applySessionBind(dirty, first.bind)
+    assert.equal(duplicate.ok, false)
+    assert.equal(duplicate.code, "SX_STALE_GENERATION_OR_SEQ")
+    assert.equal(duplicate.state, dirty)
+    // Newer generation resets transient output/commands/diagnostics.
+    const second = validateSessionBind(validBind({
+        sessionId: "session-2-2", generation: 2, contextSeq: 1,
+        usage: "unused", layout: "portrait", runState: "waiting",
+    }), { frameId: FRAME })
+    assert.equal(second.ok, true)
+    const reset = applySessionBind(dirty, second.bind)
+    assert.equal(reset.ok, true)
+    assert.deepEqual(reset.state.blixel.pixels, [0, 0, 0, 0, 0])
+    assert.equal(reset.state.motors.enabled, false)
+    assert.deepEqual(reset.state.diagnostics, [])
+    assert.equal(reset.state.presentation.generation, 2)
+    assert.equal(reset.state.presentation.fenceSeq, 0)
+    assert.equal(reset.state.managed.generation, 2)
+    // A retired (older) generation is rejected without mutation.
+    const retired = applySessionBind(reset.state, first.bind)
+    assert.equal(retired.ok, false)
+    assert.equal(retired.code, "SX_STALE_GENERATION_OR_SEQ")
+    assert.equal(retired.state, reset.state)
+    // A failed terminal state cannot accept another bind.
+    const failed = failManaged(dirty, "SX_PROTOCOL_UNSUPPORTED")
+    assert.equal(failed.managed.failed, true)
+    assert.equal(failed.managed.code, "SX_PROTOCOL_UNSUPPORTED")
+    assert.equal(failed.blixel.pixels[0], 0xff0000)
+    assert.equal(applySessionBind(failed, second.bind).ok, false)
+})
+
+test("strict managed inner schemas accept real v1 payloads and reject malformed/newer ones", () => {
+    const validMessages = [
+        { v: 1, type: "init", caps: ["blixel", "motors"] },
+        { type: "init", v: 1 },
+        { v: 1, type: "ready" },
+        { type: "caps", supported: ["blixel"], unsupported: ["buttons"] },
+        { v: 1, type: "blixel", pixels: [1, 2, 3, 4, 5], brightness: 128 },
+        { type: "blixel", pixels: [1, 2, 3, 4, 5] },
+        { v: 1, type: "motor", motor: "left", direction: "forward", speed: 50 },
+        { v: 1, type: "motor-enable", enabled: true },
+        {
+            v: 1,
+            type: "state",
+            blixel: { pixels: [1, 2, 3, 4, 5], brightness: 64 },
+            motors: {
+                enabled: true,
+                left: { direction: "forward", speed: 30 },
+                right: { direction: "brake", speed: 0 },
+            },
+        },
+        { v: 1, type: "unsupported", feature: "servo" },
+    ]
+    for (const message of validMessages) {
+        const result = validateManagedInnerMessage(message)
+        assert.equal(result.ok, true, `${JSON.stringify(message)} -> ${JSON.stringify(result)}`)
+    }
+    const invalid = [
+        { type: "init", v: 1, caps: ["blixel", "blixel"] },
+        { type: "init", v: 1, caps: "blixel" },
+        { type: "init", v: 1, extra: 1 },
+        { type: "init" },
+        { type: "ready", v: 1, extra: 1 },
+        { type: "caps", supported: ["a"] },
+        { type: "caps", supported: "no", unsupported: [] },
+        { type: "blixel", pixels: [1, 2, 3] },
+        { type: "blixel", pixels: [0, 0, 0, 0, 0x1000000] },
+        { type: "blixel", pixels: [1, 2, 3, 4, 5], brightness: 256 },
+        { type: "blixel", pixels: [1, 2, 3, 4, 5], extra: true },
+        { type: "motor", motor: "middle", direction: "forward", speed: 10 },
+        { type: "motor", motor: "left", direction: "sideways", speed: 10 },
+        { type: "motor", motor: "left", direction: "forward", speed: 101 },
+        { type: "motor", motor: "left", direction: "forward", speed: 10, extra: 1 },
+        { type: "motor-enable", enabled: "yes" },
+        { type: "state", blixel: { pixels: [1, 2, 3, 4, 5], brightness: 1 }, motors: {
+            enabled: true, left: { direction: "brake", speed: 0 },
+        } },
+        { type: "state", blixel: { pixels: [1, 2, 3, 4, 5], brightness: 1, extra: 1 }, motors: {
+            enabled: true, left: { direction: "brake", speed: 0 }, right: { direction: "brake", speed: 0 },
+        } },
+        { type: "unsupported", feature: "" },
+        { type: "unsupported", feature: "x".repeat(100) },
+        { type: "mystery", v: 1 },
+        { type: "blixel", v: 0, pixels: [1, 2, 3, 4, 5] },
+    ]
+    for (const message of invalid) {
+        const result = validateManagedInnerMessage(message)
+        assert.equal(result.ok, false, JSON.stringify(message))
+        assert.equal(result.dropped, true)
+        assert.equal(result.stateChanged, false)
+        assert.equal(result.code, "SX_HANDSHAKE_SCHEMA", JSON.stringify(message))
+    }
+    for (const message of [
+        { type: "ready", v: 2 },
+        { type: "init", v: 2 },
+        { type: "blixel", v: 2, pixels: [1, 2, 3, 4, 5] },
+    ]) {
+        const result = validateManagedInnerMessage(message)
+        assert.equal(result.ok, false)
+        assert.equal(result.code, "SX_PROTOCOL_UNSUPPORTED")
+        assert.equal(result.failClosed, true)
+    }
+})
+
+test("parent origin parsing trusts only exact origins and falls back fail-closed", () => {
+    assert.equal(resolveParentOrigin("https://editor.example", "https://panel.example"), "https://editor.example")
+    assert.equal(resolveParentOrigin("https://editor.example/", "https://panel.example"), "https://editor.example")
+    assert.equal(resolveParentOrigin("http://localhost:5173", "http://localhost:4199"), "http://localhost:5173")
+    for (const bad of [
+        "", null, undefined, "*", "https://editor.example/path",
+        "https://editor.example?x=1", "javascript:alert(1)", "null", "not a url",
+    ]) {
+        assert.equal(resolveParentOrigin(bad, "https://panel.example"), "https://panel.example",
+            JSON.stringify(bad))
+    }
+    assert.deepEqual(initialManaged(), {
+        active: false, bound: false, failed: false, code: null,
+        sessionId: null, generation: 0, contextSeq: 0, channel: CHANNEL,
+        protocolVersion: 0, frameId: null, artifactDigest: null,
+        targetBuildDigest: null, usage: "unknown", layout: "portrait", runState: "waiting",
+    })
 })

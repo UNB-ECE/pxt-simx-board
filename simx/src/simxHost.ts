@@ -1,4 +1,4 @@
-import { CHANNEL } from "./protocol.js"
+import { CHANNEL, resolveParentOrigin } from "./protocol.js"
 
 /** Current panel iframe id from the URL hash assigned by SimulatorDriver.createFrame. */
 export function readHostFrameId(): string {
@@ -15,8 +15,10 @@ export function readHostFrameId(): string {
  */
 export function notifyHost(type: "simx-ready" | "simx-unavailable") {
     if (!window.parent || window.parent === window) return
+    // Only an exact parentOrigin value from the host URL is trusted; a
+    // malformed or path-bearing query value falls back to our own origin.
     const params = new URLSearchParams(window.location.search)
-    const origin = params.get("parentOrigin") || window.location.origin
+    const origin = resolveParentOrigin(params.get("parentOrigin"), window.location.origin)
     try {
         window.parent.postMessage(
             { type, channel: CHANNEL, frameId: readHostFrameId() || undefined },
@@ -31,7 +33,7 @@ export function sendPanelAspectRatio(value: number) {
     if (!window.parent || window.parent === window) return
     if (!Number.isFinite(value) || value < 0.25 || value > 4) return
     const params = new URLSearchParams(window.location.search)
-    const origin = params.get("parentOrigin") || window.location.origin
+    const origin = resolveParentOrigin(params.get("parentOrigin"), window.location.origin)
     try {
         window.parent.postMessage(
             { type: "aspectratio", channel: CHANNEL, frameid: readHostFrameId(), value },

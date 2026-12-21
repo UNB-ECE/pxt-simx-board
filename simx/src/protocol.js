@@ -12,9 +12,38 @@ export const LAYOUT_VALUES = ["portrait", "landscape"]
 export const RUN_STATE_VALUES = ["waiting", "live", "stopped"]
 export const FENCED_KINDS = ["run", "stop", "killed"]
 
+// Feature #1079: exact session handshake field sets shared with the host
+// guard. The v1 bind carries presentation hints; the ack echoes only the
+// identity/sequence fields so the host can validate an exact echo.
+export const SESSION_BIND_KEYS = Object.freeze([
+    "type", "v", "sessionId", "generation", "contextSeq", "channel",
+    "protocolVersion", "frameId", "artifactDigest", "targetBuildDigest",
+    "usage", "layout", "runState",
+])
+export const SESSION_BOUND_KEYS = Object.freeze([
+    "type", "v", "sessionId", "generation", "contextSeq", "channel",
+    "protocolVersion", "frameId",
+])
+
+// Stable fail-closed codes used by the managed session adapter on the panel.
+export const MANAGED_CODES = Object.freeze({
+    protocolUnsupported: "SX_PROTOCOL_UNSUPPORTED",
+    channelMismatch: "SX_CHANNEL_MISMATCH",
+    handshakeSchema: "SX_HANDSHAKE_SCHEMA",
+    staleGenerationOrSeq: "SX_STALE_GENERATION_OR_SEQ",
+    originOrSourceMismatch: "SX_ORIGIN_OR_SOURCE_MISMATCH",
+    frameNotFresh: "SX_FRAME_NOT_FRESH",
+    panelUnavailable: "SX_PANEL_UNAVAILABLE",
+})
+
 const DIRECTIONS = ["forward", "backward", "brake"]
 const SIDES = ["left", "right"]
 const MAX_DIAGNOSTICS = 20
+const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/
+const MANAGED_MESSAGE_TYPES = [
+    "init", "ready", "caps", "blixel", "motor", "motor-enable", "state",
+    "unsupported",
+]
 
 export function initialPresentation() {
     return {
@@ -42,6 +71,30 @@ export function initialState() {
         unsupported: [],
         diagnostics: [],
         presentation: initialPresentation(),
+        managed: initialManaged(),
+    }
+}
+
+// Default managed-session status for legacy panels and fresh generations.
+// `active` + `bound` become true only after a strict simx-session-bind; a
+// protocol/channel failure marks `failed` and stops all further mutation.
+export function initialManaged() {
+    return {
+        active: false,
+        bound: false,
+        failed: false,
+        code: null,
+        sessionId: null,
+        generation: 0,
+        contextSeq: 0,
+        channel: CHANNEL,
+        protocolVersion: 0,
+        frameId: null,
+        artifactDigest: null,
+        targetBuildDigest: null,
+        usage: "unknown",
+        layout: "portrait",
+        runState: "waiting",
     }
 }
 
@@ -190,6 +243,7 @@ export function reduce(state, message) {
                 ...initialState(),
                 protocol: Number.isFinite(version) ? version : PROTOCOL_VERSION,
                 presentation: state.presentation ? { ...state.presentation } : initialPresentation(),
+                managed: state.managed ? { ...state.managed } : initialManaged(),
             }
 
         case "state":
@@ -303,6 +357,7 @@ export function applyPresentationContext(state, context) {
             unsupported: state.unsupported,
             presentation,
             status: statusForRunState(context.runState),
+            managed: state.managed ? { ...state.managed } : initialManaged(),
         }
     }
     return {
@@ -345,6 +400,448 @@ export function applyDriverEvent(state, event) {
         return { ...state, status: "stopped" }
     }
     return state
+}
+
+// ---------------------------------------------------------------------------
+// Feature #1079 managed session validation and state transitions
+// ---------------------------------------------------------------------------
+
+/** True when an object only carries keys from the allowed strict set. */
+function hasOnlyAllowedKeys(value, allowed) {
+    if (!isPlainObject(value)) return false
+    return Object.keys(value).every(key => allowed.includes(key))
+}
+
+/** True when every required key is an own property of the object. */
+function hasRequiredKeys(value, required) {
+    return isPlainObject(value)
+        && required.every(key => Object.prototype.hasOwnProperty.call(value, key))
+}
+
+/** True when a value is a bounded, non-empty printable label. */
+function isSafeLabel(value, maxLength = 128) {
+    if (typeof value !== "string") return false
+    const trimmed = value.trim()
+    return trimmed.length > 0 && trimmed.length <= maxLength
+        && !/[\u0000-\u001f\u007f]/.test(trimmed)
+}
+
+/** True when a value is a canonical sha256 content digest string. */
+function isDigestValue(value) {
+    return typeof value === "string" && DIGEST_PATTERN.test(value)
+}
+
+/** Validate a strictly-integer inner protocol version field. */
+function validateMessageVersion(value, { required = false } = {}) {
+    if (value === undefined) {
+        return required
+            ? { ok: false, code: MANAGED_CODES.handshakeSchema, reason: "message.v is required." }
+            : { ok: true }
+    }
+    if (!isPositiveSafeInteger(value)) {
+        return { ok: false, code: MANAGED_CODES.handshakeSchema, reason: "message.v must be a positive safe integer." }
+    }
+    if (value !== PROTOCOL_VERSION) {
+        return {
+            ok: false,
+            code: MANAGED_CODES.protocolUnsupported,
+            reason: `Protocol version ${value} is not supported in managed mode.`,
+            failClosed: true,
+        }
+    }
+    return { ok: true }
+}
+
+/**
+ * Resolve the trusted parent origin for the panel. Only an exact
+ * `scheme://host[:port]` origin from the URL query is accepted; malformed or
+ * path-bearing values fall back to the panel's own origin (fail closed).
+ */
+export function resolveParentOrigin(rawValue, ownOrigin) {
+    const fallback = typeof ownOrigin === "string" && ownOrigin ? ownOrigin : "null"
+    if (typeof rawValue !== "string" || !rawValue) return fallback
+    try {
+        const parsed = new URL(rawValue)
+        const normalized = rawValue.replace(/\/$/, "")
+        if (parsed.origin !== "null" && parsed.origin === normalized) return parsed.origin
+    } catch {
+        // Invalid origin text falls through to the own-origin fallback.
+    }
+    return fallback
+}
+
+/** Build the exact v1 panel-to-host ack for a validated bind. */
+export function createSessionBoundMessage(bind) {
+    return {
+        type: "simx-session-bound",
+        v: PROTOCOL_VERSION,
+        sessionId: bind.sessionId,
+        generation: bind.generation,
+        contextSeq: bind.contextSeq,
+        channel: bind.channel,
+        protocolVersion: bind.protocolVersion,
+        frameId: bind.frameId,
+    }
+}
+
+/**
+ * Strictly validate a `simx-session-bind` envelope. Returns a normalized bind
+ * and exact ack on success, or a zero-mutation rejection with a stable code.
+ * Source/origin/frameId binding is enforced here using the expected URL-hash
+ * frameId; newer/unsupported protocol and channel mismatches request fail
+ * closed handling in managed mode.
+ */
+export function validateSessionBind(value, expected = {}) {
+    const reject = (code, reason, failClosed = false) => ({
+        ok: false,
+        dropped: true,
+        stateChanged: false,
+        code,
+        reason,
+        ...(failClosed ? { failClosed: true } : {}),
+    })
+    if (!isPlainObject(value) || !hasExactKeys(value, SESSION_BIND_KEYS)) {
+        return reject(MANAGED_CODES.handshakeSchema,
+            "simx-session-bind must have the exact session bind keys.")
+    }
+    if (value.type !== "simx-session-bind") {
+        return reject(MANAGED_CODES.handshakeSchema, "The bind message type is invalid.")
+    }
+    if (typeof value.v !== "number" || !Number.isSafeInteger(value.v) || value.v < 1) {
+        return reject(MANAGED_CODES.handshakeSchema, "bind.v must be a positive safe integer.")
+    }
+    if (value.v !== PROTOCOL_VERSION) {
+        return reject(MANAGED_CODES.protocolUnsupported,
+            `Protocol version ${value.v} is not supported in managed mode.`, true)
+    }
+    if (typeof value.protocolVersion !== "number"
+        || !Number.isSafeInteger(value.protocolVersion) || value.protocolVersion < 1) {
+        return reject(MANAGED_CODES.handshakeSchema,
+            "bind.protocolVersion must be a positive safe integer.")
+    }
+    if (value.protocolVersion !== PROTOCOL_VERSION) {
+        return reject(MANAGED_CODES.protocolUnsupported,
+            `Protocol version ${value.protocolVersion} is not supported in managed mode.`, true)
+    }
+    const expectedChannel = expected.expectedChannel || CHANNEL
+    if (value.channel !== CHANNEL || value.channel !== expectedChannel) {
+        return reject(MANAGED_CODES.channelMismatch,
+            "The bind channel does not match the approved simulator channel.", true)
+    }
+    if (!isSafeLabel(value.frameId, 160)) {
+        return reject(MANAGED_CODES.handshakeSchema, "bind.frameId is invalid.")
+    }
+    if (expected.frameId !== undefined && value.frameId !== expected.frameId) {
+        return reject(MANAGED_CODES.originOrSourceMismatch,
+            "The bind frameId does not match the panel URL-hash frameId.")
+    }
+    if (!isSafeLabel(value.sessionId, 160)) {
+        return reject(MANAGED_CODES.handshakeSchema, "bind.sessionId is invalid.")
+    }
+    if (!isPositiveSafeInteger(value.generation) || !isPositiveSafeInteger(value.contextSeq)) {
+        return reject(MANAGED_CODES.handshakeSchema,
+            "bind.generation and bind.contextSeq must be positive safe integers.")
+    }
+    if (!isDigestValue(value.artifactDigest) || !isDigestValue(value.targetBuildDigest)) {
+        return reject(MANAGED_CODES.handshakeSchema,
+            "bind artifactDigest and targetBuildDigest must be canonical sha256 digests.")
+    }
+    if (!USAGE_VALUES.includes(value.usage)
+        || !LAYOUT_VALUES.includes(value.layout)
+        || !RUN_STATE_VALUES.includes(value.runState)) {
+        return reject(MANAGED_CODES.handshakeSchema,
+            "bind usage/layout/runState are invalid.")
+    }
+    const bind = {
+        type: value.type,
+        v: value.v,
+        sessionId: value.sessionId,
+        generation: value.generation,
+        contextSeq: value.contextSeq,
+        channel: value.channel,
+        protocolVersion: value.protocolVersion,
+        frameId: value.frameId,
+        artifactDigest: value.artifactDigest,
+        targetBuildDigest: value.targetBuildDigest,
+        usage: value.usage,
+        layout: value.layout,
+        runState: value.runState,
+    }
+    return { ok: true, bind, boundMessage: createSessionBoundMessage(bind) }
+}
+
+/**
+ * Apply a validated bind to panel state. Duplicate/older generations are
+ * rejected with zero mutation; a newer generation resets all transient
+ * command/output state before installing the new session and presentation
+ * baseline. The ack is produced separately by createSessionBoundMessage.
+ */
+export function applySessionBind(state, bind) {
+    const current = (state && state.managed) || initialManaged()
+    if (current.failed) {
+        return {
+            ok: false,
+            state,
+            stateChanged: false,
+            code: current.code || MANAGED_CODES.protocolUnsupported,
+            reason: "The managed panel is already disabled after a protocol failure.",
+        }
+    }
+    if (!bind || !isPositiveSafeInteger(bind.generation) || !isPositiveSafeInteger(bind.contextSeq)) {
+        return {
+            ok: false,
+            state,
+            stateChanged: false,
+            code: MANAGED_CODES.handshakeSchema,
+            reason: "A validated bind is required.",
+        }
+    }
+    if (current.bound && bind.generation <= current.generation) {
+        return {
+            ok: false,
+            state,
+            stateChanged: false,
+            code: MANAGED_CODES.staleGenerationOrSeq,
+            reason: bind.generation === current.generation
+                ? "Duplicate session generation bind rejected."
+                : "Retired session generation bind rejected.",
+        }
+    }
+    const presentation = {
+        active: true,
+        frameId: bind.frameId,
+        generation: bind.generation,
+        contextSeq: bind.contextSeq,
+        fenceSeq: 0,
+        usage: bind.usage,
+        layout: bind.layout,
+        runState: bind.runState,
+    }
+    const fresh = initialState()
+    const managed = {
+        active: true,
+        bound: true,
+        failed: false,
+        code: null,
+        sessionId: bind.sessionId,
+        generation: bind.generation,
+        contextSeq: bind.contextSeq,
+        channel: bind.channel,
+        protocolVersion: bind.protocolVersion,
+        frameId: bind.frameId,
+        artifactDigest: bind.artifactDigest,
+        targetBuildDigest: bind.targetBuildDigest,
+        usage: bind.usage,
+        layout: bind.layout,
+        runState: bind.runState,
+    }
+    const next = {
+        ...fresh,
+        protocol: bind.protocolVersion,
+        status: statusForRunState(bind.runState),
+        presentation,
+        managed,
+    }
+    return { ok: true, state: next, stateChanged: true }
+}
+
+/** Enter the terminal fail-closed managed state without mutating simulated data. */
+export function failManaged(state, code) {
+    const current = (state && state.managed) || initialManaged()
+    const nextCode = code || MANAGED_CODES.protocolUnsupported
+    if (current.failed && current.code === nextCode) return state
+    return {
+        ...state,
+        managed: {
+            ...current,
+            active: false,
+            bound: false,
+            failed: true,
+            code: nextCode,
+        },
+    }
+}
+
+/** True when a pixels array is five finite integers within 24-bit range. */
+function validPixelsStrict(value) {
+    return Array.isArray(value) && value.length === PIXEL_COUNT
+        && value.every(pixel => typeof pixel === "number" && Number.isInteger(pixel)
+            && pixel >= 0 && pixel <= 0xffffff)
+}
+
+/** True when a motor descriptor has exact direction/speed keys. */
+function validMotorStrict(value) {
+    if (!isPlainObject(value) || !hasExactKeys(value, ["direction", "speed"])) return false
+    if (!DIRECTIONS.includes(value.direction)) return false
+    return typeof value.speed === "number" && Number.isFinite(value.speed)
+        && value.speed >= 0 && value.speed <= 100
+}
+
+/** True when brightness is an integer from 0 through 255. */
+function validBrightnessStrict(value) {
+    return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 255
+}
+
+/**
+ * Strictly validate one inner board message for managed sessions. Unknown
+ * types, missing/extra keys, wrong field types and newer protocol versions are
+ * rejected; newer/unsupported versions signal fail-closed handling.
+ */
+export function validateManagedInnerMessage(value) {
+    const reject = (code, reason, failClosed = false) => ({
+        ok: false,
+        dropped: true,
+        stateChanged: false,
+        code,
+        reason,
+        ...(failClosed ? { failClosed: true } : {}),
+    })
+    if (!isPlainObject(value) || typeof value.type !== "string"
+        || !MANAGED_MESSAGE_TYPES.includes(value.type)) {
+        return reject(MANAGED_CODES.handshakeSchema,
+            "The managed panel message type is missing or unknown.")
+    }
+    const type = value.type
+    const schema = {
+        init: { required: ["type", "v"], allowed: ["type", "v", "caps"] },
+        ready: { required: ["type", "v"], allowed: ["type", "v"] },
+        caps: { required: ["type", "supported", "unsupported"], allowed: ["type", "supported", "unsupported", "v"] },
+        blixel: { required: ["type", "pixels"], allowed: ["type", "pixels", "brightness", "v"] },
+        motor: { required: ["type", "motor", "direction", "speed"], allowed: ["type", "motor", "direction", "speed", "v"] },
+        "motor-enable": { required: ["type", "enabled"], allowed: ["type", "enabled", "v"] },
+        state: { required: ["type", "blixel", "motors"], allowed: ["type", "blixel", "motors", "v"] },
+        unsupported: { required: ["type", "feature"], allowed: ["type", "feature", "v"] },
+    }[type]
+    if (!hasOnlyAllowedKeys(value, schema.allowed) || !hasRequiredKeys(value, schema.required)) {
+        return reject(MANAGED_CODES.handshakeSchema,
+            `Managed panel message ${type} has missing or unexpected fields.`)
+    }
+    const versionCheck = validateMessageVersion(value.v, {
+        required: schema.required.includes("v"),
+    })
+    if (!versionCheck.ok) {
+        return reject(versionCheck.code, versionCheck.reason, !!versionCheck.failClosed)
+    }
+    if (type === "init") {
+        if (value.caps !== undefined) {
+            if (!Array.isArray(value.caps) || value.caps.length > 64
+                || value.caps.some(label => !isSafeLabel(label, 64))
+                || new Set(value.caps).size !== value.caps.length) {
+                return reject(MANAGED_CODES.handshakeSchema,
+                    "init.caps must be a bounded array of unique capability labels.")
+            }
+        }
+        return {
+            ok: true,
+            message: {
+                type: "init",
+                v: value.v,
+                ...(value.caps !== undefined ? { caps: [...value.caps] } : {}),
+            },
+        }
+    }
+    if (type === "ready") {
+        return { ok: true, message: { type: "ready", v: value.v } }
+    }
+    if (type === "caps") {
+        if (!Array.isArray(value.supported) || !Array.isArray(value.unsupported)
+            || value.supported.some(label => !isSafeLabel(label, 64))
+            || value.unsupported.some(label => !isSafeLabel(label, 64))) {
+            return reject(MANAGED_CODES.handshakeSchema,
+                "caps.supported and caps.unsupported must be arrays of capability labels.")
+        }
+        return {
+            ok: true,
+            message: {
+                type: "caps",
+                supported: [...value.supported],
+                unsupported: [...value.unsupported],
+            },
+        }
+    }
+    if (type === "blixel") {
+        if (!validPixelsStrict(value.pixels)) {
+            return reject(MANAGED_CODES.handshakeSchema,
+                "blixel.pixels must contain five finite integer LED values.")
+        }
+        if (value.brightness !== undefined && !validBrightnessStrict(value.brightness)) {
+            return reject(MANAGED_CODES.handshakeSchema,
+                "blixel.brightness must be an integer from 0 to 255.")
+        }
+        return {
+            ok: true,
+            message: {
+                type: "blixel",
+                pixels: [...value.pixels],
+                ...(value.brightness !== undefined ? { brightness: value.brightness } : {}),
+            },
+        }
+    }
+    if (type === "motor") {
+        if (!SIDES.includes(value.motor)) {
+            return reject(MANAGED_CODES.handshakeSchema, "motor.motor must be left or right.")
+        }
+        if (!DIRECTIONS.includes(value.direction)) {
+            return reject(MANAGED_CODES.handshakeSchema, "motor.direction is invalid.")
+        }
+        if (typeof value.speed !== "number" || !Number.isFinite(value.speed)
+            || value.speed < 0 || value.speed > 100) {
+            return reject(MANAGED_CODES.handshakeSchema,
+                "motor.speed must be a number from 0 to 100.")
+        }
+        return {
+            ok: true,
+            message: {
+                type: "motor",
+                motor: value.motor,
+                direction: value.direction,
+                speed: value.speed,
+            },
+        }
+    }
+    if (type === "motor-enable") {
+        if (typeof value.enabled !== "boolean") {
+            return reject(MANAGED_CODES.handshakeSchema, "motor-enable.enabled must be a boolean.")
+        }
+        return { ok: true, message: { type: "motor-enable", enabled: value.enabled } }
+    }
+    if (type === "state") {
+        if (!isPlainObject(value.blixel)
+            || !hasExactKeys(value.blixel, ["pixels", "brightness"])
+            || !validPixelsStrict(value.blixel.pixels)
+            || !validBrightnessStrict(value.blixel.brightness)) {
+            return reject(MANAGED_CODES.handshakeSchema,
+                "state.blixel must contain strict pixels and brightness fields.")
+        }
+        if (!isPlainObject(value.motors)
+            || !hasExactKeys(value.motors, ["enabled", "left", "right"])
+            || typeof value.motors.enabled !== "boolean"
+            || !validMotorStrict(value.motors.left)
+            || !validMotorStrict(value.motors.right)) {
+            return reject(MANAGED_CODES.handshakeSchema,
+                "state.motors must contain enabled, left and right with strict fields.")
+        }
+        return {
+            ok: true,
+            message: {
+                type: "state",
+                blixel: { pixels: [...value.blixel.pixels], brightness: value.blixel.brightness },
+                motors: {
+                    enabled: value.motors.enabled,
+                    left: { direction: value.motors.left.direction, speed: value.motors.left.speed },
+                    right: { direction: value.motors.right.direction, speed: value.motors.right.speed },
+                },
+            },
+        }
+    }
+    if (type === "unsupported") {
+        if (!isSafeLabel(value.feature, 96)) {
+            return reject(MANAGED_CODES.handshakeSchema,
+                "unsupported.feature must be a bounded capability label.")
+        }
+        return { ok: true, message: { type: "unsupported", feature: value.feature.trim() } }
+    }
+    return reject(MANAGED_CODES.handshakeSchema, "Unknown managed panel message.")
 }
 
 export function pixelCss(pixel, brightness) {
