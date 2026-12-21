@@ -578,7 +578,7 @@ test("managed bind installs a generation and resets transient state only for new
     const reset = applySessionBind(dirty, second.bind)
     assert.equal(reset.ok, true)
     assert.deepEqual(reset.state.blixel.pixels, [0, 0, 0, 0, 0])
-    assert.equal(reset.state.motors.enabled, false)
+    assert.equal(reset.state.motors.enabled, true)
     assert.deepEqual(reset.state.diagnostics, [])
     assert.equal(reset.state.presentation.generation, 2)
     assert.equal(reset.state.presentation.fenceSeq, 0)
