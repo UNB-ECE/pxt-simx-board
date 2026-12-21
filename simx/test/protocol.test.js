@@ -27,14 +27,53 @@ test("channel matches the approved-repo key", () => {
     assert.equal(PROTOCOL_VERSION, 1)
 })
 
-test("initial state is idle and empty", () => {
+test("initial state is idle, enabled and stopped", () => {
     const state = initialState()
     assert.equal(state.status, "waiting")
     assert.deepEqual(state.blixel.pixels, [0, 0, 0, 0, 0])
     assert.equal(state.blixel.brightness, 255)
-    assert.equal(state.motors.enabled, false)
+    assert.equal(state.motors.enabled, true)
     assert.deepEqual(state.motors.left, { direction: "brake", speed: 0 })
+    assert.deepEqual(state.motors.right, { direction: "brake", speed: 0 })
     assert.deepEqual(state.diagnostics, [])
+})
+
+test("state snapshot keeps enabled default until explicitly disabled", () => {
+    const state = reduce(initialState(), {
+        v: 1,
+        type: "state",
+        blixel: { pixels: [0, 0, 0, 0, 0], brightness: 255 },
+        motors: {
+            enabled: false,
+            left: { direction: "brake", speed: 0 },
+            right: { direction: "brake", speed: 0 },
+        },
+    })
+    assert.equal(state.motors.enabled, true)
+    const active = reduce(initialState(), {
+        v: 1,
+        type: "state",
+        blixel: { pixels: [0, 0, 0, 0, 0], brightness: 255 },
+        motors: {
+            enabled: false,
+            left: { direction: "forward", speed: 40 },
+            right: { direction: "brake", speed: 0 },
+        },
+    })
+    assert.equal(active.motors.enabled, true)
+    const disabled = reduce(active, { v: 1, type: "motor-enable", enabled: false })
+    assert.equal(disabled.motors.enabled, false)
+    const keptDisabled = reduce(disabled, {
+        v: 1,
+        type: "state",
+        blixel: { pixels: [0, 0, 0, 0, 0], brightness: 255 },
+        motors: {
+            enabled: false,
+            left: { direction: "forward", speed: 40 },
+            right: { direction: "brake", speed: 0 },
+        },
+    })
+    assert.equal(keptDisabled.motors.enabled, false)
 })
 
 test("init resets the panel", () => {
@@ -539,7 +578,7 @@ test("managed bind installs a generation and resets transient state only for new
     const reset = applySessionBind(dirty, second.bind)
     assert.equal(reset.ok, true)
     assert.deepEqual(reset.state.blixel.pixels, [0, 0, 0, 0, 0])
-    assert.equal(reset.state.motors.enabled, false)
+    assert.equal(reset.state.motors.enabled, true)
     assert.deepEqual(reset.state.diagnostics, [])
     assert.equal(reset.state.presentation.generation, 2)
     assert.equal(reset.state.presentation.fenceSeq, 0)
