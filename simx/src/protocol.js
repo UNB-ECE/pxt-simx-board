@@ -35,7 +35,8 @@ export function initialState() {
         protocol: 0,
         blixel: { pixels: [0, 0, 0, 0, 0], brightness: 255 },
         motors: {
-            enabled: false,
+            // The motor driver defaults to enabled with both channels stopped.
+            enabled: true,
             left: { direction: "brake", speed: 0 },
             right: { direction: "brake", speed: 0 },
         },
@@ -192,7 +193,20 @@ export function reduce(state, message) {
                 presentation: state.presentation ? { ...state.presentation } : initialPresentation(),
             }
 
-        case "state":
+        case "state": {
+            const left = normalizeMotor(
+                message.motors && message.motors.left,
+                base.motors.left,
+            )
+            const right = normalizeMotor(
+                message.motors && message.motors.right,
+                base.motors.right,
+            )
+            const reportedEnabled = Boolean(message.motors && message.motors.enabled)
+            // Extensions that rely on the default state may report enabled
+            // false in the initial snapshot. The simulator default is enabled
+            // and stopped, so a false snapshot only preserves an explicit
+            // disable already delivered via motor-enable.
             return {
                 ...base,
                 status: "live",
@@ -206,17 +220,12 @@ export function reduce(state, message) {
                     ),
                 },
                 motors: {
-                    enabled: Boolean(message.motors && message.motors.enabled),
-                    left: normalizeMotor(
-                        message.motors && message.motors.left,
-                        base.motors.left,
-                    ),
-                    right: normalizeMotor(
-                        message.motors && message.motors.right,
-                        base.motors.right,
-                    ),
+                    enabled: reportedEnabled || base.motors.enabled,
+                    left,
+                    right,
                 },
             }
+        }
 
         case "blixel":
             return {
