@@ -151,10 +151,13 @@ export function useSimxMessages(): SimxState {
                     expectedChannel: CHANNEL,
                 })
                 if (!result.ok) {
-                    if (result.failClosed) closeManaged(result.code)
+                    if (result.failClosed && result.code) closeManaged(result.code)
                     return
                 }
-                if (currentManaged.bound && result.bind.generation <= currentManaged.generation) {
+                const bind = result.bind
+                const boundMessage = result.boundMessage
+                if (!bind || !boundMessage) return
+                if (currentManaged.bound && bind.generation <= currentManaged.generation) {
                     // Duplicate/retired generation: drop with zero mutation.
                     return
                 }
@@ -163,10 +166,10 @@ export function useSimxMessages(): SimxState {
                 clearRetries()
                 lastFenceSeq = 0
                 sawState = false
-                const applied = applySessionBind(stateRef.current, result.bind)
+                const applied = applySessionBind(stateRef.current, bind)
                 if (!applied.ok) return
                 commit(applied.state)
-                sendBound(result.boundMessage)
+                sendBound(boundMessage)
                 return
             }
 
@@ -248,10 +251,11 @@ export function useSimxMessages(): SimxState {
                     // sequence/state mutation. Newer protocols fail closed.
                     const validated = validateManagedInnerMessage(message)
                     if (!validated.ok) {
-                        if (validated.failClosed) closeManaged(validated.code)
+                        if (validated.failClosed && validated.code) closeManaged(validated.code)
                         return
                     }
-                    innerMessage = validated.message as SimxMessage
+                    if (!validated.message) return
+                    innerMessage = validated.message
                 }
                 lastFenceSeq = fence.seq
                 if (message.type === "state") {
