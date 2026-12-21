@@ -107,12 +107,71 @@ export const MANAGED_CODES: { [name: string]: string }
 export function initialPresentation(): PresentationState
 export function initialManaged(): ManagedSessionState
 export function initialState(): SimxState
+export interface SessionBindMessage {
+    type: "simx-session-bind"
+    v: 1
+    sessionId: string
+    generation: number
+    contextSeq: number
+    channel: string
+    protocolVersion: number
+    frameId: string
+    artifactDigest: string
+    targetBuildDigest: string
+    usage: MotorUsage
+    layout: LayoutMode
+    runState: RunState
+}
+
+export interface SessionBoundMessage {
+    type: "simx-session-bound"
+    v: 1
+    sessionId: string
+    generation: number
+    contextSeq: number
+    channel: string
+    protocolVersion: number
+    frameId: string
+}
+
+export interface SessionBindResult {
+    ok: boolean
+    bind?: SessionBindMessage
+    boundMessage?: SessionBoundMessage
+    dropped?: boolean
+    stateChanged?: boolean
+    failClosed?: boolean
+    code?: string
+    reason?: string
+}
+
+export interface SessionBindApplyResult {
+    ok: boolean
+    state: SimxState
+    stateChanged: boolean
+    code?: string
+    reason?: string
+}
+
+export interface ManagedMessageResult {
+    ok: boolean
+    message?: SimxMessage
+    dropped?: boolean
+    stateChanged?: boolean
+    failClosed?: boolean
+    code?: string
+    reason?: string
+}
+
 export function resolveParentOrigin(rawValue: unknown, ownOrigin?: string): string
-export function createSessionBoundMessage(bind: any): any
-export function validateSessionBind(value: unknown, expected?: { frameId?: string; expectedChannel?: string }): any
-export function applySessionBind(state: SimxState, bind: any): { ok: boolean; state: SimxState; stateChanged: boolean; code?: string; reason?: string }
+export function createSessionBoundMessage(bind: SessionBindMessage): SessionBoundMessage
+export function validateSessionBind(
+    value: unknown,
+    expected?: { frameId?: string; expectedChannel?: string },
+): SessionBindResult
+export function applySessionBind(state: SimxState, bind: SessionBindMessage): SessionBindApplyResult
 export function failManaged(state: SimxState, code?: string): SimxState
-export function validateManagedInnerMessage(value: unknown): any
+export function validateManagedInnerMessage(value: unknown): ManagedMessageResult
 export function validatePresentationContext(
     value: unknown,
     expectedFrameId?: string,
