@@ -20,6 +20,32 @@ npm run dev     # http://localhost:5173
 npm run build   # static app in simx/dist
 ```
 
+### Artifact identity manifest (#1079)
+
+`scripts/build-manifest.mjs` hashes the exact staged `simx/dist` files (sorted
+path/size/sha256, manifest excluded, timestamps ignored) with a canonical
+JSON `artifactDigest`, validates the required target/build metadata, and writes
+`simx-artifact.json` beside `index.html`. Run it after a build, for example:
+
+```sh
+cd simx
+npm run build
+npm run build:manifest -- \
+  --repo UNB-ECE/pxt-simx-blixel \
+  --source-commit "$(git rev-parse HEAD)" \
+  --pxt-microbit-commit <40-hex-commit> \
+  --pxt-microbit-version 9.1.1 \
+  --pxt-core-commit <40-hex-commit> \
+  --pxt-core-version 13.2.4 \
+  --target-config ../path/to/targetconfig.json \
+  --dependency-mode private-source \
+  --workflow local --run-id local
+```
+
+The platform release build (`scripts/build-simx.sh`) supplies the real target
+metadata and stages the manifest beside the panel. Missing target/build
+metadata, unsafe paths, symlinks and mismatched digests fail the command.
+
 In the editor, run a local target with the simx dev URL configured and open the
 editor at `?simxdev`; the panel then loads from the Vite dev server. Production
 serves the built app from the editor's own origin, so no GitHub Pages or pxt

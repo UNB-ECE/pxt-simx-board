@@ -7,6 +7,32 @@ on:
             - v**
     
     workflow_dispatch:
+        inputs:
+            pxt_microbit_commit:
+                description: "Target pxt-microbit commit (40-hex) for the artifact manifest"
+                required: false
+                type: string
+            pxt_microbit_version:
+                description: "Target pxt-microbit version"
+                required: false
+                type: string
+            pxt_core_commit:
+                description: "Target pxt-core commit (40-hex)"
+                required: false
+                type: string
+            pxt_core_version:
+                description: "Target pxt-core version"
+                required: false
+                type: string
+            target_config_digest:
+                description: "Canonical sha256 digest of targetconfig.json (sha256:<64hex>)"
+                required: false
+                type: string
+            dependency_mode:
+                description: "Dependency mode (for example private-source or published-npm)"
+                required: false
+                default: "private-source"
+                type: string
 
 jobs:
     build:
@@ -29,6 +55,26 @@ jobs:
               working-directory: simx
             - run: npm run build
               working-directory: simx
+            # Standalone/forced-dispatch artifact identity: only runs when the
+            # target build metadata is supplied. The platform release build
+            # (scripts/build-simx.sh) is authoritative and always emits it.
+            - name: Build deterministic artifact identity manifest
+              if: ${{ github.event_name == 'workflow_dispatch' && inputs.pxt_microbit_commit != '' }}
+              working-directory: simx
+              env:
+                  SIMX_TARGET_PXT_MICROBIT_COMMIT: ${{ inputs.pxt_microbit_commit }}
+                  SIMX_TARGET_PXT_MICROBIT_VERSION: ${{ inputs.pxt_microbit_version }}
+                  SIMX_TARGET_PXT_CORE_COMMIT: ${{ inputs.pxt_core_commit }}
+                  SIMX_TARGET_PXT_CORE_VERSION: ${{ inputs.pxt_core_version }}
+                  SIMX_TARGET_CONFIG_DIGEST: ${{ inputs.target_config_digest }}
+                  SIMX_TARGET_DEPENDENCY_MODE: ${{ inputs.dependency_mode }}
+              run: |
+                  npm run build:manifest -- \
+                    --dist dist \
+                    --repo "${{ github.repository }}" \
+                    --source-commit "${{ github.sha }}" \
+                    --workflow "${{ github.workflow }}" \
+                    --run-id "${{ github.run_id }}"
             - name: github pages
               uses: peaceiris/actions-gh-pages@373f7f263a76c20808c831209c920827a82a2847 # v3
               if: ${{ github.ref == 'refs/heads/master' }}

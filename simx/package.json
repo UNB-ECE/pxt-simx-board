@@ -6,8 +6,10 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --build && vite build",
+    "build:manifest": "node scripts/build-manifest.mjs",
     "test": "node --test test/*.test.js",
     "test:browser": "npm run build && node test/browser.mjs",
+    "test:session-browser": "node test/session-browser.mjs",
     "clean": "tsc --build --clean && rimraf dist && rimraf node_modules/.vite && rimraf node_modules/.cache",
     "lint": "eslint .",
     "prettier": "prettier --write ./src"
